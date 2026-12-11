@@ -253,7 +253,7 @@
       <h2>Scheduled jobs</h2>
       <table>
         <thead><tr>
-          <th>Type</th><th>Runs at (your time)</th><th>Timezone picked</th><th>Status</th><th>Result</th><th></th>
+          <th>Type</th><th>Repeats</th><th>Runs at (your time)</th><th>Timezone picked</th><th>Status</th><th>Result</th><th></th>
         </tr></thead>
         <tbody id="scheduledJobsBody"></tbody>
       </table>
@@ -286,8 +286,28 @@
   <div class="modal-box panel">
     <h2 id="scheduleTitle">Schedule</h2>
     <p class="muted" id="scheduleSub" style="margin:4px 0 0; font-size:12px"></p>
-    <label class="field-label" for="scheduleWhen">Date &amp; time</label>
-    <input type="datetime-local" id="scheduleWhen" />
+    <label class="field-label" style="display:flex; align-items:center; gap:6px">
+      <input type="checkbox" id="scheduleRepeatWeekly" style="width:auto" />
+      Repeat weekly
+    </label>
+    <div id="scheduleOnceWrap">
+      <label class="field-label" for="scheduleWhen">Date &amp; time</label>
+      <input type="datetime-local" id="scheduleWhen" />
+    </div>
+    <div id="scheduleWeeklyWrap" style="display:none">
+      <label class="field-label" for="scheduleWeekday">Day of week</label>
+      <select id="scheduleWeekday">
+        <option value="0">Monday</option>
+        <option value="1">Tuesday</option>
+        <option value="2">Wednesday</option>
+        <option value="3">Thursday</option>
+        <option value="4" selected>Friday</option>
+        <option value="5">Saturday</option>
+        <option value="6">Sunday</option>
+      </select>
+      <label class="field-label" for="scheduleTime">Time</label>
+      <input type="time" id="scheduleTime" value="10:00" />
+    </div>
     <label class="field-label" for="scheduleTz">Timezone</label>
     <select id="scheduleTz"></select>
     <div id="scheduleLimitWrap">
@@ -904,6 +924,8 @@
 
   // --- scheduling --------------------------------------------------------
   let scheduleJobType = null;
+  let editingJobId = null;
+  const WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
   function populateTimezones() {
     const sel = document.getElementById("scheduleTz");
@@ -923,24 +945,65 @@
     ).join("");
   }
 
+  function toggleScheduleRecurrenceFields() {
+    const weekly = document.getElementById("scheduleRepeatWeekly").checked;
+    document.getElementById("scheduleOnceWrap").style.display = weekly ? "none" : "block";
+    document.getElementById("scheduleWeeklyWrap").style.display = weekly ? "block" : "none";
+  }
+  document.getElementById("scheduleRepeatWeekly").addEventListener("change", toggleScheduleRecurrenceFields);
+
   function openSchedule(jobType) {
     scheduleJobType = jobType;
+    editingJobId = null;
     document.getElementById("scheduleTitle").textContent =
       jobType === "scrape" ? "Schedule a scrape" : "Schedule a media migration";
     document.getElementById("scheduleSub").textContent =
       jobType === "scrape"
-        ? "Runs once at the chosen time, in the chosen timezone."
+        ? "Runs once at the chosen time, or repeats weekly."
         : "Runs unattended — scans then uploads straight away, no approval step.";
     document.getElementById("scheduleLimitWrap").style.display = jobType === "scrape" ? "block" : "none";
     document.getElementById("scheduleErr").textContent = "";
+    document.getElementById("scheduleSubmitBtn").textContent = "Schedule";
+    document.getElementById("scheduleRepeatWeekly").disabled = false;
+    document.getElementById("scheduleRepeatWeekly").checked = false;
+    toggleScheduleRecurrenceFields();
 
     const d = new Date(Date.now() + 60 * 60 * 1000); // default: 1 hour from now
     d.setSeconds(0, 0);
     const pad = n => String(n).padStart(2, "0");
     document.getElementById("scheduleWhen").value =
       `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    document.getElementById("scheduleWeekday").value = "4";
+    document.getElementById("scheduleTime").value = "10:00";
     document.getElementById("scheduleLimit").value = "";
     document.getElementById("scheduleWorkers").value = "";
+
+    document.getElementById("scheduleOverlay").classList.add("show");
+  }
+
+  function openScheduleEdit(job) {
+    scheduleJobType = job.job_type;
+    editingJobId = job.id;
+    document.getElementById("scheduleTitle").textContent = "Edit recurring schedule";
+    document.getElementById("scheduleSub").textContent =
+      job.job_type === "scrape"
+        ? "Repeats weekly. Change the day/time below."
+        : "Repeats weekly, runs unattended — scans then uploads straight away.";
+    document.getElementById("scheduleLimitWrap").style.display = job.job_type === "scrape" ? "block" : "none";
+    document.getElementById("scheduleErr").textContent = "";
+    document.getElementById("scheduleSubmitBtn").textContent = "Save";
+    document.getElementById("scheduleRepeatWeekly").checked = true;
+    document.getElementById("scheduleRepeatWeekly").disabled = true; // editing is always of a weekly job
+    toggleScheduleRecurrenceFields();
+
+    document.getElementById("scheduleWeekday").value = String(job.weekday);
+    document.getElementById("scheduleTime").value = job.time_of_day;
+    const params = job.params || {};
+    document.getElementById("scheduleLimit").value = params.limit ?? "";
+    document.getElementById("scheduleWorkers").value = params.workers ?? "";
+
+    populateTimezones();
+    document.getElementById("scheduleTz").value = job.timezone_name;
 
     document.getElementById("scheduleOverlay").classList.add("show");
   }
@@ -954,25 +1017,42 @@
   document.getElementById("scheduleCancelBtn").addEventListener("click", closeSchedule);
 
   document.getElementById("scheduleSubmitBtn").addEventListener("click", async () => {
-    const when = document.getElementById("scheduleWhen").value;
     const tz = document.getElementById("scheduleTz").value;
+    const weekly = document.getElementById("scheduleRepeatWeekly").checked;
     const errEl = document.getElementById("scheduleErr");
     errEl.textContent = "";
-    if (!when) { errEl.textContent = "Pick a date and time."; return; }
 
-    const payload = { scheduled_at: when, timezone: tz };
+    let payload, path, method;
+    if (weekly) {
+      const weekday = Number(document.getElementById("scheduleWeekday").value);
+      const time_of_day = document.getElementById("scheduleTime").value;
+      if (!time_of_day) { errEl.textContent = "Pick a time."; return; }
+      payload = { weekday, time_of_day, timezone: tz };
+      if (editingJobId) {
+        path = `/api/admin/scheduled-jobs/${editingJobId}`;
+        method = "PATCH";
+      } else {
+        path = scheduleJobType === "scrape" ? "/api/admin/scrape/recurring" : "/api/admin/media/recurring";
+        method = "POST";
+      }
+    } else {
+      const when = document.getElementById("scheduleWhen").value;
+      if (!when) { errEl.textContent = "Pick a date and time."; return; }
+      payload = { scheduled_at: when, timezone: tz };
+      path = scheduleJobType === "scrape" ? "/api/admin/scrape/schedule" : "/api/admin/media/schedule";
+      method = "POST";
+    }
     if (scheduleJobType === "scrape") {
       const limit = document.getElementById("scheduleLimit").value;
       if (limit) payload.limit = Number(limit);
       const workers = document.getElementById("scheduleWorkers").value;
       if (workers) payload.workers = Number(workers);
     }
-    const path = scheduleJobType === "scrape" ? "/api/admin/scrape/schedule" : "/api/admin/media/schedule";
 
     document.getElementById("scheduleSubmitBtn").disabled = true;
     try {
       const res = await fetch(path, {
-        method: "POST",
+        method,
         headers: {
           "X-API-Key": sessionStorage.getItem(KEY_STORAGE) || "",
           "Content-Type": "application/json",
@@ -998,19 +1078,27 @@
     catch { return; }
     const body = document.getElementById("scheduledJobsBody");
     if (!jobs.length) {
-      body.innerHTML = '<tr><td colspan="6" class="empty">No scheduled jobs yet — use Schedule… above.</td></tr>';
+      body.innerHTML = '<tr><td colspan="7" class="empty">No scheduled jobs yet — use Schedule… above.</td></tr>';
       return;
     }
+    const jobsById = {};
+    jobs.forEach(j => { jobsById[j.id] = j; });
     body.innerHTML = jobs.map(j => `
       <tr>
         <td>${h(j.job_type === "scrape" ? "Scrape" : "Media migration")}</td>
-        <td>${fmtDateUtc(j.scheduled_at_utc)}</td>
+        <td class="muted">${j.recurrence === "weekly" ? `every ${h(WEEKDAY_NAMES[j.weekday])} ${h(j.time_of_day)}` : "once"}</td>
+        <td>${fmtDateUtc(j.scheduled_at_utc)}${j.recurrence === "weekly" ? ' <span class="muted">(next)</span>' : ""}</td>
         <td class="muted">${h(j.timezone_name)}</td>
         <td><span class="badge ${h(j.status)}">${h(j.status)}</span></td>
         <td class="muted">${j.result_run_id ? `run #${j.result_run_id}` : (j.error ? h(j.error) : "—")}</td>
-        <td>${j.status === "pending"
-          ? `<button class="btn-ghost btn-sm cancel-sched-btn" data-id="${j.id}">Cancel</button>`
-          : ""}</td>
+        <td>
+          ${j.status === "pending" && j.recurrence === "weekly"
+            ? `<button class="btn-ghost btn-sm edit-sched-btn" data-id="${j.id}">Edit</button>`
+            : ""}
+          ${j.status === "pending"
+            ? `<button class="btn-ghost btn-sm cancel-sched-btn" data-id="${j.id}">Cancel</button>`
+            : ""}
+        </td>
       </tr>
     `).join("");
     body.querySelectorAll(".cancel-sched-btn").forEach(btn => {
@@ -1023,6 +1111,9 @@
           alert("Failed to cancel: " + e.message);
         }
       });
+    });
+    body.querySelectorAll(".edit-sched-btn").forEach(btn => {
+      btn.addEventListener("click", () => openScheduleEdit(jobsById[btn.dataset.id]));
     });
   }
 

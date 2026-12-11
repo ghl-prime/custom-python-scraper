@@ -398,14 +398,22 @@ class MediaRun(Base):
 
 class ScheduledJob(Base):
     """
-    A one-time future trigger for 'scrape' or 'media_migrate', created from
-    the dashboard's Schedule button.
+    A future trigger for 'scrape' or 'media_migrate', created from the
+    dashboard's Schedule button -- either one-time ("once") or a standing
+    weekly rule ("weekly").
 
     scheduled_at_utc is the only time value the scheduler loop actually
     compares against `now()`; timezone_name is kept purely so the original
     local time the user picked can be displayed back correctly later
     (DST-safe, since it's resolved fresh via zoneinfo on every read rather
     than baked into a fixed UTC offset at creation time).
+
+    For recurrence='weekly', scheduled_at_utc always holds the *next*
+    upcoming occurrence: after each firing the scheduler recomputes it from
+    weekday + time_of_day + timezone_name and puts status back to 'pending'
+    instead of leaving it 'fired' forever, so it naturally comes due again
+    next week. fired_at/result_run_id then mean "most recent firing", not
+    "the one and only firing".
     """
 
     __tablename__ = "scheduled_jobs"
@@ -415,8 +423,13 @@ class ScheduledJob(Base):
     scheduled_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     timezone_name: Mapped[str] = mapped_column(String(60))  # IANA, e.g. "Asia/Dhaka"
 
+    recurrence: Mapped[str] = mapped_column(String(10), default="once")  # once | weekly
+    weekday: Mapped[int | None] = mapped_column(Integer)  # 0=Mon .. 6=Sun; weekly only
+    time_of_day: Mapped[str | None] = mapped_column(String(5))  # "HH:MM" local; weekly only
+
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
-    # scrape only: {"only": [...], "limit": ...}; unused for media_migrate
+    # scrape only: {"only": [...], "limit": ..., "workers": ..., "delay": ..., "revalidate": ...};
+    # unused for media_migrate
     params: Mapped[dict | None] = mapped_column(JsonCol)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

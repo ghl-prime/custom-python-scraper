@@ -249,11 +249,36 @@ class ScheduleRequest(BaseModel):
     revalidate: bool | None = None  # scrape only -- overrides SCRAPE_REVALIDATE
 
 
+class RecurringScheduleRequest(BaseModel):
+    weekday: int  # 0=Mon .. 6=Sun
+    time_of_day: str  # "HH:MM", local to `timezone`
+    timezone: str  # IANA zone name, e.g. "Asia/Dhaka"
+    only: list[str] | None = None  # scrape only
+    limit: int | None = None  # scrape only
+    workers: int | None = None  # scrape only -- overrides SCRAPE_WORKERS
+    delay: float | None = None  # scrape only -- overrides SCRAPE_DELAY
+    revalidate: bool | None = None  # scrape only -- overrides SCRAPE_REVALIDATE
+
+
+class RecurringScheduleUpdate(BaseModel):
+    weekday: int | None = None
+    time_of_day: str | None = None
+    timezone: str | None = None
+    only: list[str] | None = None  # scrape only
+    limit: int | None = None  # scrape only
+    workers: int | None = None  # scrape only
+    delay: float | None = None  # scrape only
+    revalidate: bool | None = None  # scrape only
+
+
 class ScheduledJobOut(ORMModel):
     id: int
     job_type: str
     scheduled_at_utc: datetime
     timezone_name: str
+    recurrence: str
+    weekday: int | None = None
+    time_of_day: str | None = None
     status: str
     params: dict[str, Any] | None = None
     created_at: datetime

@@ -17,7 +17,7 @@ from __future__ import annotations
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -37,6 +37,29 @@ def to_utc(local_naive: datetime, timezone_name: str) -> datetime:
     """A naive local datetime + IANA zone name -> an aware UTC datetime."""
     aware_local = local_naive.replace(tzinfo=ZoneInfo(timezone_name))
     return aware_local.astimezone(timezone.utc)
+
+
+def next_weekly_occurrence(
+    weekday: int, time_of_day: str, timezone_name: str, after: datetime
+) -> datetime:
+    """Earliest UTC instant strictly after `after` that lands on `weekday`
+    (0=Mon..6=Sun) at local `time_of_day` ("HH:MM") in `timezone_name`.
+
+    Recomputed fresh from the local wall-clock fields each call (not a fixed
+    7-day UTC offset), so DST transitions in `timezone_name` don't cause the
+    recurring time-of-day to drift.
+    """
+    tz = ZoneInfo(timezone_name)
+    after_local = after.astimezone(tz)
+    hour, minute = (int(part) for part in time_of_day.split(":"))
+    for days_ahead in range(8):
+        d = after_local.date() + timedelta(days=days_ahead)
+        if d.weekday() != weekday:
+            continue
+        candidate_local = datetime(d.year, d.month, d.day, hour, minute, tzinfo=tz)
+        if candidate_local > after_local:
+            return candidate_local.astimezone(timezone.utc)
+    raise RuntimeError("next_weekly_occurrence: no match found in 8-day window")
 
 
 def _due_jobs(db: Session) -> list[ScheduledJob]:
@@ -61,9 +84,16 @@ def _fire_scrape(job_id: int) -> None:
             # Another job is holding the lock -- leave 'pending' and let the
             # next poll tick try again rather than dropping the schedule.
             return
-        job.status = "fired"
         job.fired_at = datetime.now(timezone.utc)
         job.result_run_id = run_id
+        job.error = None
+        if job.recurrence == "weekly":
+            job.scheduled_at_utc = next_weekly_occurrence(
+                job.weekday, job.time_of_day, job.timezone_name, after=job.scheduled_at_utc
+            )
+            job.status = "pending"
+        else:
+            job.status = "fired"
         db.commit()
     finally:
         db.close()
@@ -83,9 +113,16 @@ def _fire_media_migrate(job_id: int) -> None:
         started, run_id, message = start_media_scan("schedule")
         if not started:
             return  # lock held elsewhere; retry next poll tick
-        job.status = "fired"
         job.fired_at = datetime.now(timezone.utc)
         job.result_run_id = run_id
+        job.error = None
+        if job.recurrence == "weekly":
+            job.scheduled_at_utc = next_weekly_occurrence(
+                job.weekday, job.time_of_day, job.timezone_name, after=job.scheduled_at_utc
+            )
+            job.status = "pending"
+        else:
+            job.status = "fired"
         db.commit()
     finally:
         db.close()

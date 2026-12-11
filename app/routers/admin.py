@@ -38,8 +38,16 @@ from app.media_jobs import (
 )
 from app.models import ENTITY_MODELS, MediaRun, ScheduledJob, ScrapeRun
 from app.routers.common import require_admin
-from app.scheduler import to_utc
-from app.schemas import MediaRunOut, RunOut, ScheduledJobOut, ScheduleRequest, ScrapeAccepted
+from app.scheduler import next_weekly_occurrence, to_utc
+from app.schemas import (
+    MediaRunOut,
+    RecurringScheduleRequest,
+    RecurringScheduleUpdate,
+    RunOut,
+    ScheduledJobOut,
+    ScheduleRequest,
+    ScrapeAccepted,
+)
 
 router = APIRouter(
     prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)]
@@ -317,5 +325,91 @@ def cancel_scheduled_job(job_id: int, db: Session = Depends(get_db)):
     if job.status != "pending":
         raise HTTPException(status.HTTP_409_CONFLICT, f"job is '{job.status}', not pending")
     job.status = "cancelled"
+    db.commit()
+    return ScheduledJobOut.model_validate(job)
+
+
+# ---------------------------------------------------------------------------
+# Recurring (weekly) schedules -- same table, recurrence='weekly'. After each
+# firing the scheduler recomputes scheduled_at_utc to the next occurrence and
+# puts status back to 'pending' (see app/scheduler.py), so the same row keeps
+# coming due every week instead of a new row being created per firing.
+# ---------------------------------------------------------------------------
+def _schedule_recurring(job_type: str, body: RecurringScheduleRequest, db: Session) -> ScheduledJob:
+    if not 0 <= body.weekday <= 6:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "weekday must be 0 (Mon) .. 6 (Sun)")
+    try:
+        datetime.strptime(body.time_of_day, "%H:%M")
+        first_run_utc = next_weekly_occurrence(
+            body.weekday, body.time_of_day, body.timezone, after=datetime.now(timezone.utc)
+        )
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"invalid weekday/time_of_day/timezone: {exc}",
+        )
+
+    job = ScheduledJob(
+        job_type=job_type, scheduled_at_utc=first_run_utc, timezone_name=body.timezone,
+        recurrence="weekly", weekday=body.weekday, time_of_day=body.time_of_day,
+        status="pending",
+        params={
+            "only": body.only, "limit": body.limit,
+            "workers": body.workers, "delay": body.delay, "revalidate": body.revalidate,
+        } if job_type == "scrape" else None,
+    )
+    db.add(job)
+    db.commit()
+    return job
+
+
+@router.post("/scrape/recurring", response_model=ScheduledJobOut, status_code=status.HTTP_201_CREATED,
+             summary="Create a recurring (weekly) scrape schedule")
+def schedule_scrape_recurring(body: RecurringScheduleRequest, db: Session = Depends(get_db)):
+    return ScheduledJobOut.model_validate(_schedule_recurring("scrape", body, db))
+
+
+@router.post("/media/recurring", response_model=ScheduledJobOut, status_code=status.HTTP_201_CREATED,
+             summary="Create a recurring (weekly) media migration schedule (runs unattended)")
+def schedule_media_recurring(body: RecurringScheduleRequest, db: Session = Depends(get_db)):
+    return ScheduledJobOut.model_validate(_schedule_recurring("media_migrate", body, db))
+
+
+@router.patch("/scheduled-jobs/{job_id}", response_model=ScheduledJobOut,
+              summary="Edit a pending recurring schedule's day/time/params")
+def update_scheduled_job(job_id: int, body: RecurringScheduleUpdate, db: Session = Depends(get_db)):
+    job = db.get(ScheduledJob, job_id)
+    if job is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"scheduled job {job_id} not found")
+    if job.recurrence != "weekly":
+        raise HTTPException(status.HTTP_409_CONFLICT, "only recurring (weekly) schedules can be edited")
+    if job.status != "pending":
+        raise HTTPException(status.HTTP_409_CONFLICT, f"job is '{job.status}', not pending")
+
+    weekday = body.weekday if body.weekday is not None else job.weekday
+    time_of_day = body.time_of_day if body.time_of_day is not None else job.time_of_day
+    tz_name = body.timezone if body.timezone is not None else job.timezone_name
+    if not 0 <= weekday <= 6:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "weekday must be 0 (Mon) .. 6 (Sun)")
+    try:
+        datetime.strptime(time_of_day, "%H:%M")
+        next_run_utc = next_weekly_occurrence(weekday, time_of_day, tz_name, after=datetime.now(timezone.utc))
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"invalid weekday/time_of_day/timezone: {exc}",
+        )
+
+    job.weekday = weekday
+    job.time_of_day = time_of_day
+    job.timezone_name = tz_name
+    job.scheduled_at_utc = next_run_utc
+    if job.job_type == "scrape":
+        params = dict(job.params or {})
+        for field in ("only", "limit", "workers", "delay", "revalidate"):
+            value = getattr(body, field)
+            if value is not None:
+                params[field] = value
+        job.params = params
     db.commit()
     return ScheduledJobOut.model_validate(job)
